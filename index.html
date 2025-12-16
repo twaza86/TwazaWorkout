@@ -1,0 +1,869 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Gym Tracker</title>
+
+  <link rel="manifest" href="manifest.json" />
+  <meta name="theme-color" content="#0f172a" />
+
+  <!-- iPhone home screen icon (optional). If you don't add icons, iOS will use a generic icon. -->
+  <link rel="apple-touch-icon" href="icon.png" />
+
+  <!-- Tailwind (styling) -->
+  <script src="https://cdn.tailwindcss.com"></script>
+
+  <!-- React (UMD) -->
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+
+  <!-- Recharts (charts) -->
+  <script src="https://unpkg.com/recharts/umd/Recharts.min.js"></script>
+
+  <!-- Babel (lets us run JSX in a single HTML file; fine for family/personal use) -->
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+  <style>
+    @media print {
+      .no-print { display: none !important; }
+      .print-card { break-inside: avoid; }
+      body { background: white !important; }
+    }
+  </style>
+</head>
+
+<body class="bg-slate-50">
+  <div id="root"></div>
+
+  <script>
+    // Service Worker (offline + installable PWA)
+    if ("serviceWorker" in navigator) {
+      window.addEventListener("load", () => {
+        navigator.serviceWorker.register("./service-worker.js");
+      });
+    }
+  </script>
+
+  <script type="text/babel">
+    const { useEffect, useMemo, useRef, useState } = React;
+    const {
+      ResponsiveContainer, LineChart, Line, XAxis, YAxis, Tooltip, CartesianGrid,
+      BarChart, Bar
+    } = Recharts;
+
+    const LS_KEY = "gym_tracker_family_v1";
+
+    const uid = (p="id") => `${p}_${Math.random().toString(16).slice(2)}_${Date.now().toString(16)}`;
+    const fmtDate = (d) => {
+      const dt = (typeof d === "string") ? new Date(d) : d;
+      if (Number.isNaN(dt.getTime())) return "";
+      return dt.toISOString().slice(0,10);
+    };
+    const fmtShort = (d) => {
+      const dt = (typeof d === "string") ? new Date(d) : d;
+      return dt.toLocaleDateString(undefined, { month:"short", day:"numeric" });
+    };
+    const clamp = (n, min, max) => Math.max(min, Math.min(max, n));
+    const e1rm = (w, r) => {
+      const W = Number(w), R = Number(r);
+      if (!isFinite(W) || !isFinite(R) || W<=0 || R<=0) return 0;
+      return W * (1 + R/30);
+    };
+
+    const seedExercises = [
+      { id:"ex_squat", name:"Back Squat", muscle:"Legs" },
+      { id:"ex_bench", name:"Bench Press", muscle:"Chest" },
+      { id:"ex_deadlift", name:"Deadlift", muscle:"Back" },
+      { id:"ex_ohp", name:"Overhead Press", muscle:"Shoulders" },
+      { id:"ex_row", name:"Seated Row", muscle:"Back" },
+      { id:"ex_pulldown", name:"Lat Pulldown", muscle:"Back" },
+      { id:"ex_curl", name:"Bicep Curl", muscle:"Arms" },
+      { id:"ex_triceps", name:"Triceps Pushdown", muscle:"Arms" }
+    ];
+
+    const defaultProfile = (name="Me") => ({
+      id: uid("profile"),
+      name,
+      sessions: [],
+      body: [],
+      goals: []
+    });
+
+    const defaultState = () => {
+      const me = defaultProfile("Me");
+      return {
+        meta: { units: "kg", restSec: 120 },
+        exercises: seedExercises,
+        profiles: [me],
+        activeProfileId: me.id
+      };
+    };
+
+    function loadState() {
+      const raw = localStorage.getItem(LS_KEY);
+      if (!raw) return defaultState();
+      try {
+        const s = JSON.parse(raw);
+        if (!s?.profiles?.length) return defaultState();
+        if (!s.activeProfileId) s.activeProfileId = s.profiles[0].id;
+        return s;
+      } catch {
+        return defaultState();
+      }
+    }
+
+    function saveState(s) {
+      localStorage.setItem(LS_KEY, JSON.stringify(s));
+    }
+
+    function sessionVolume(session) {
+      let v = 0;
+      for (const ex of session.exercises || []) {
+        for (const st of ex.sets || []) {
+          const w = Number(st.weight||0), r = Number(st.reps||0);
+          if (isFinite(w) && isFinite(r)) v += w*r;
+        }
+      }
+      return v;
+    }
+
+    function bestE1RMForExercise(sessions, exId) {
+      let best = 0;
+      for (const ses of sessions) {
+        for (const ex of ses.exercises || []) {
+          if (ex.exerciseId !== exId) continue;
+          for (const st of ex.sets || []) best = Math.max(best, e1rm(st.weight, st.reps));
+        }
+      }
+      return best;
+    }
+
+    function App() {
+      const [state, setState] = useState(loadState);
+      const [tab, setTab] = useState("dashboard");
+      const [activeSessionId, setActiveSessionId] = useState(null);
+
+      // Rest timer (simple)
+      const [timerOpen, setTimerOpen] = useState(false);
+      const [timerRemaining, setTimerRemaining] = useState(0);
+      const timerRef = useRef(null);
+
+      useEffect(() => saveState(state), [state]);
+
+      useEffect(() => {
+        if (!timerOpen || timerRemaining <= 0) return;
+        timerRef.current = window.setInterval(() => setTimerRemaining(t => t-1), 1000);
+        return () => { if (timerRef.current) window.clearInterval(timerRef.current); timerRef.current = null; };
+      }, [timerOpen, timerRemaining]);
+
+      const activeProfile = useMemo(() => {
+        return state.profiles.find(p => p.id === state.activeProfileId) || state.profiles[0];
+      }, [state]);
+
+      const sessionsSorted = useMemo(() => {
+        return [...(activeProfile.sessions||[])].sort((a,b) => (a.date < b.date ? 1 : -1));
+      }, [activeProfile.sessions]);
+
+      const activeSession = useMemo(() => {
+        if (!activeSessionId) return null;
+        return (activeProfile.sessions||[]).find(s => s.id === activeSessionId) || null;
+      }, [activeProfile.sessions, activeSessionId]);
+
+      const units = state.meta.units;
+
+      const stats = useMemo(() => {
+        const total = (activeProfile.sessions||[]).length;
+        const last7 = sessionsSorted.filter(s => {
+          const d = new Date(s.date);
+          const cutoff = new Date(); cutoff.setDate(cutoff.getDate()-7);
+          return d >= cutoff;
+        });
+        const vol7 = last7.reduce((a,s)=>a+sessionVolume(s),0);
+
+        const lastWeight = [...(activeProfile.body||[])].sort((a,b)=>a.date<b.date?1:-1).find(x=>x.weight);
+        return { total, vol7, lastWeight: lastWeight?.weight ?? "—", lastWeightDate: lastWeight?.date ?? "" };
+      }, [activeProfile.sessions, activeProfile.body, sessionsSorted]);
+
+      const volumeSeries = useMemo(() => {
+        return sessionsSorted.slice(0,30).map(s => ({ date: fmtDate(s.date), volume: Math.round(sessionVolume(s)) })).reverse();
+      }, [sessionsSorted]);
+
+      const weightSeries = useMemo(() => {
+        return [...(activeProfile.body||[])].filter(x=>x.weight).sort((a,b)=>a.date<b.date?-1:1).slice(-60)
+          .map(x => ({ date: fmtDate(x.date), weight: Number(x.weight) }));
+      }, [activeProfile.body]);
+
+      const prRows = useMemo(() => {
+        const rows = (state.exercises||[]).map(ex => ({
+          id: ex.id,
+          name: ex.name,
+          best: Math.round(bestE1RMForExercise(activeProfile.sessions||[], ex.id))
+        })).filter(r=>r.best>0).sort((a,b)=>b.best-a.best).slice(0,6);
+        return rows;
+      }, [state.exercises, activeProfile.sessions]);
+
+      function updateState(mut) {
+        setState(prev => {
+          const next = JSON.parse(JSON.stringify(prev));
+          mut(next);
+          return next;
+        });
+      }
+
+      function updateProfile(mut) {
+        updateState(s => {
+          const p = s.profiles.find(x=>x.id===s.activeProfileId) || s.profiles[0];
+          mut(p);
+        });
+      }
+
+      function startBlankWorkout() {
+        const id = uid("ses");
+        const today = fmtDate(new Date());
+        updateProfile(p => {
+          p.sessions.push({ id, name:"Workout", date: today, exercises: [], notes:"", startTime: new Date().toISOString(), endTime:"" });
+        });
+        setActiveSessionId(id);
+        setTab("workout");
+      }
+
+      function finishWorkout() {
+        if (!activeSession) return;
+        updateProfile(p => {
+          const ses = p.sessions.find(x=>x.id===activeSession.id);
+          if (ses) ses.endTime = new Date().toISOString();
+        });
+        setActiveSessionId(null);
+        setTab("history");
+      }
+
+      function deleteSession(id) {
+        updateProfile(p => { p.sessions = (p.sessions||[]).filter(s => s.id !== id); });
+        if (activeSessionId === id) setActiveSessionId(null);
+      }
+
+      function addExerciseToSession(exId) {
+        if (!activeSession) return;
+        updateProfile(p => {
+          const ses = p.sessions.find(s=>s.id===activeSession.id);
+          ses.exercises.push({
+            id: uid("wex"),
+            exerciseId: exId,
+            sets: [{ id: uid("set"), weight:"", reps:"", rpe:"", done:false }],
+            notes:""
+          });
+        });
+      }
+
+      function addSet(wexId) {
+        updateProfile(p => {
+          const ses = p.sessions.find(s=>s.id===activeSession.id);
+          const wex = ses.exercises.find(x=>x.id===wexId);
+          wex.sets.push({ id: uid("set"), weight:"", reps:"", rpe:"", done:false });
+        });
+      }
+
+      function updateSet(wexId, setId, patch) {
+        updateProfile(p => {
+          const ses = p.sessions.find(s=>s.id===activeSession.id);
+          const wex = ses.exercises.find(x=>x.id===wexId);
+          const st = wex.sets.find(x=>x.id===setId);
+          Object.assign(st, patch);
+        });
+      }
+
+      function toggleSet(wexId, setId) {
+        updateProfile(p => {
+          const ses = p.sessions.find(s=>s.id===activeSession.id);
+          const wex = ses.exercises.find(x=>x.id===wexId);
+          const st = wex.sets.find(x=>x.id===setId);
+          st.done = !st.done;
+        });
+      }
+
+      function removeExercise(wexId) {
+        updateProfile(p => {
+          const ses = p.sessions.find(s=>s.id===activeSession.id);
+          ses.exercises = ses.exercises.filter(x=>x.id!==wexId);
+        });
+      }
+
+      function exportJSON() {
+        const blob = new Blob([JSON.stringify(state, null, 2)], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `gym-tracker-export-${fmtDate(new Date())}.json`;
+        a.click();
+        URL.revokeObjectURL(url);
+      }
+
+      function importJSON(file) {
+        const r = new FileReader();
+        r.onload = () => {
+          try {
+            const obj = JSON.parse(String(r.result||""));
+            if (!obj?.profiles?.length) throw new Error("Not a valid export.");
+            setState(obj);
+            setTab("dashboard");
+            setActiveSessionId(null);
+          } catch (e) {
+            alert("Import failed: " + e.message);
+          }
+        };
+        r.readAsText(file);
+      }
+
+      return (
+        <div className="min-h-screen">
+          <div className="max-w-6xl mx-auto px-4 py-6">
+            {/* Header */}
+            <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4 no-print">
+              <div>
+                <div className="text-xl font-semibold text-slate-900">Gym Tracker (Family)</div>
+                <div className="text-xs text-slate-500">Free • Offline • Each phone keeps its own data</div>
+              </div>
+              <div className="flex gap-2 items-center">
+                <select
+                  className="rounded-2xl border border-slate-200 bg-white px-3 py-2 text-sm"
+                  value={state.activeProfileId}
+                  onChange={(e) => { setTab("dashboard"); setActiveSessionId(null); updateState(s => s.activeProfileId = e.target.value); }}
+                >
+                  {state.profiles.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+                </select>
+                <button
+                  className="rounded-2xl border border-slate-900 bg-slate-900 text-white px-4 py-2 text-sm"
+                  onClick={startBlankWorkout}
+                >
+                  + New workout
+                </button>
+              </div>
+            </div>
+
+            {/* Tabs */}
+            <div className="mt-5 flex flex-wrap gap-2 no-print">
+              {[
+                ["dashboard","Dashboard"],
+                ["workout","Workout"],
+                ["history","History"],
+                ["progress","Progress"],
+                ["reports","Reports"],
+                ["settings","Settings"]
+              ].map(([k,label]) => (
+                <button
+                  key={k}
+                  onClick={() => setTab(k)}
+                  className={"rounded-2xl px-4 py-2 text-sm border " + (tab===k ? "bg-slate-900 text-white border-slate-900" : "bg-white border-slate-200")}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            {/* Content */}
+            <div className="mt-6 space-y-6">
+              {tab==="dashboard" && (
+                <>
+                  <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+                    <Stat label="Total workouts" value={stats.total} />
+                    <Stat label="7-day volume" value={`${Math.round(stats.vol7).toLocaleString()} ${units}·reps`} sub="Sum of weight × reps" />
+                    <Stat label="Latest body weight" value={stats.lastWeight==="—" ? "—" : `${stats.lastWeight} ${units}`} sub={stats.lastWeightDate ? `Logged ${stats.lastWeightDate}` : ""} />
+                    <Stat label="Rest timer default" value={`${state.meta.restSec}s`} />
+                  </div>
+
+                  <Card title="Training volume (last 30 workouts)">
+                    {volumeSeries.length===0 ? <Empty title="No workouts yet" /> : (
+                      <div className="h-64">
+                        <ResponsiveContainer width="100%" height="100%">
+                          <BarChart data={volumeSeries}>
+                            <CartesianGrid strokeDasharray="3 3" />
+                            <XAxis dataKey="date" tickFormatter={fmtShort} />
+                            <YAxis />
+                            <Tooltip labelFormatter={(v)=>v} />
+                            <Bar dataKey="volume" />
+                          </BarChart>
+                        </ResponsiveContainer>
+                      </div>
+                    )}
+                  </Card>
+
+                  <Card title="Top PRs (estimated 1RM)">
+                    {prRows.length===0 ? <Empty title="No PRs yet" desc="Log weight + reps in workouts." /> : (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        {prRows.map(r => (
+                          <div key={r.id} className="rounded-2xl border border-slate-200 bg-slate-50 p-3">
+                            <div className="font-medium">{r.name}</div>
+                            <div className="text-xs text-slate-500">{r.best} {units} e1RM</div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </Card>
+                </>
+              )}
+
+              {tab==="workout" && (
+                <Card title="Workout">
+                  {!activeSession ? (
+                    <Empty title="No active workout" desc="Tap “New workout” to start." />
+                  ) : (
+                    <div className="space-y-5">
+                      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                        <div className="md:col-span-2">
+                          <div className="text-xs text-slate-500">Workout name</div>
+                          <input
+                            className="mt-2 w-full rounded-2xl border border-slate-200 bg-white px-3 py-2 text-sm"
+                            value={activeSession.name}
+                            onChange={(e)=>updateProfile(p=>{
+                              const ses = p.sessions.find(s=>s.id===activeSession.id);
+                              ses.name = e.target.value;
+                            })}
+                          />
+                          <div className="mt-3 text-xs text-slate-500">Date</div>
+                          <input
+                            type="date"
+                            className="mt-2 w-full rounded-2xl border border-slate-200 bg-white px-3 py-2 text-sm"
+                            value={fmtDate(activeSession.date)}
+                            onChange={(e)=>updateProfile(p=>{
+                              const ses = p.sessions.find(s=>s.id===activeSession.id);
+                              ses.date = e.target.value;
+                            })}
+                          />
+                        </div>
+                        <div className="rounded-3xl border border-slate-200 bg-slate-50 p-4">
+                          <div className="text-xs text-slate-500">Rest timer</div>
+                          <div className="mt-2 text-2xl font-semibold tabular-nums">
+                            {timerOpen && timerRemaining>0 ? `${Math.floor(timerRemaining/60)}:${String(timerRemaining%60).padStart(2,"0")}` : `${state.meta.restSec}s`}
+                          </div>
+                          <div className="mt-3 flex gap-2">
+                            <button className="rounded-2xl border border-slate-200 bg-white px-3 py-2 text-sm"
+                              onClick={()=>{ setTimerRemaining(state.meta.restSec); setTimerOpen(true); }}>
+                              Start
+                            </button>
+                            <button className="rounded-2xl border border-slate-200 bg-white px-3 py-2 text-sm"
+                              onClick={()=>setTimerRemaining(0)}>
+                              Stop
+                            </button>
+                          </div>
+                          <div className="mt-3">
+                            <button className="rounded-2xl border border-slate-900 bg-slate-900 text-white px-3 py-2 text-sm w-full"
+                              onClick={finishWorkout}>
+                              Finish workout
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="rounded-3xl border border-slate-200 bg-white p-4">
+                        <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
+                          <div>
+                            <div className="font-semibold">Add an exercise</div>
+                            <div className="text-xs text-slate-500">Pick from your exercise library.</div>
+                          </div>
+                          <select
+                            className="rounded-2xl border border-slate-200 bg-white px-3 py-2 text-sm"
+                            onChange={(e)=>{ if(e.target.value) addExerciseToSession(e.target.value); e.target.value=""; }}
+                            defaultValue=""
+                          >
+                            <option value="">Select exercise…</option>
+                            {state.exercises.map(ex => <option key={ex.id} value={ex.id}>{ex.name}</option>)}
+                          </select>
+                        </div>
+                      </div>
+
+                      {activeSession.exercises.length===0 ? (
+                        <Empty title="No exercises yet" desc="Add an exercise above, then log sets." />
+                      ) : (
+                        activeSession.exercises.map(wex => {
+                          const ex = state.exercises.find(x=>x.id===wex.exerciseId);
+                          const done = (wex.sets||[]).filter(s=>s.done).length;
+                          return (
+                            <div key={wex.id} className="rounded-3xl border border-slate-200 bg-white p-4">
+                              <div className="flex items-center justify-between gap-3">
+                                <div>
+                                  <div className="font-semibold">{ex?.name || "Exercise"}</div>
+                                  <div className="text-xs text-slate-500">{ex?.muscle || ""} • {done}/{wex.sets.length} sets done</div>
+                                </div>
+                                <div className="flex gap-2">
+                                  <button className="rounded-2xl border border-slate-200 bg-white px-3 py-2 text-sm"
+                                    onClick={()=>addSet(wex.id)}>
+                                    + Set
+                                  </button>
+                                  <button className="rounded-2xl border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700"
+                                    onClick={()=>removeExercise(wex.id)}>
+                                    Remove
+                                  </button>
+                                </div>
+                              </div>
+
+                              <div className="mt-4 overflow-auto">
+                                <table className="w-full text-sm">
+                                  <thead>
+                                    <tr className="text-left text-xs text-slate-500">
+                                      <th className="py-2 pr-2">Set</th>
+                                      <th className="py-2 pr-2">Weight ({units})</th>
+                                      <th className="py-2 pr-2">Reps</th>
+                                      <th className="py-2 pr-2">RPE</th>
+                                      <th className="py-2 pr-2">Done</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody>
+                                    {wex.sets.map((st, idx) => (
+                                      <tr key={st.id} className="border-t border-slate-100">
+                                        <td className="py-2 pr-2 font-medium">{idx+1}</td>
+                                        <td className="py-2 pr-2">
+                                          <input className="w-28 rounded-2xl border border-slate-200 bg-white px-3 py-2 text-sm"
+                                            value={st.weight}
+                                            onChange={(e)=>updateSet(wex.id, st.id, { weight:e.target.value })}
+                                            inputMode="decimal"
+                                          />
+                                        </td>
+                                        <td className="py-2 pr-2">
+                                          <input className="w-20 rounded-2xl border border-slate-200 bg-white px-3 py-2 text-sm"
+                                            value={st.reps}
+                                            onChange={(e)=>updateSet(wex.id, st.id, { reps:e.target.value })}
+                                            inputMode="numeric"
+                                          />
+                                        </td>
+                                        <td className="py-2 pr-2">
+                                          <input className="w-20 rounded-2xl border border-slate-200 bg-white px-3 py-2 text-sm"
+                                            value={st.rpe}
+                                            onChange={(e)=>updateSet(wex.id, st.id, { rpe:e.target.value })}
+                                            inputMode="decimal"
+                                          />
+                                        </td>
+                                        <td className="py-2 pr-2">
+                                          <input type="checkbox" className="h-5 w-5"
+                                            checked={!!st.done}
+                                            onChange={()=>toggleSet(wex.id, st.id)}
+                                          />
+                                        </td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+
+                              <div className="mt-3 text-xs text-slate-500">
+                                e1RM for best set here updates in Reports/Progress.
+                              </div>
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                  )}
+                </Card>
+              )}
+
+              {tab==="history" && (
+                <Card title="History">
+                  {sessionsSorted.length===0 ? <Empty title="No history yet" /> : (
+                    <div className="space-y-3">
+                      {sessionsSorted.map(s => (
+                        <div key={s.id} className="rounded-3xl border border-slate-200 bg-white p-4 flex flex-col md:flex-row md:items-center md:justify-between gap-3">
+                          <div>
+                            <div className="font-semibold">{s.name}</div>
+                            <div className="text-xs text-slate-500">
+                              {fmtDate(s.date)} • {s.exercises.length} exercises • {Math.round(sessionVolume(s)).toLocaleString()} {units}·reps
+                            </div>
+                          </div>
+                          <div className="flex gap-2">
+                            <button className="rounded-2xl border border-slate-200 bg-white px-3 py-2 text-sm"
+                              onClick={()=>{ setActiveSessionId(s.id); setTab("workout"); }}>
+                              Open
+                            </button>
+                            <button className="rounded-2xl border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700"
+                              onClick={()=>deleteSession(s.id)}>
+                              Delete
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </Card>
+              )}
+
+              {tab==="progress" && (
+                <Card title="Progress">
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                    <div className="rounded-3xl border border-slate-200 bg-white p-4">
+                      <div className="font-semibold">Body weight trend</div>
+                      {weightSeries.length===0 ? <div className="mt-2 text-xs text-slate-500">No body logs yet.</div> : (
+                        <div className="mt-3 h-64">
+                          <ResponsiveContainer width="100%" height="100%">
+                            <LineChart data={weightSeries}>
+                              <CartesianGrid strokeDasharray="3 3" />
+                              <XAxis dataKey="date" tickFormatter={fmtShort} />
+                              <YAxis />
+                              <Tooltip labelFormatter={(v)=>v} />
+                              <Line dataKey="weight" />
+                            </LineChart>
+                          </ResponsiveContainer>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="rounded-3xl border border-slate-200 bg-white p-4">
+                      <div className="font-semibold">Strength PRs (estimated 1RM)</div>
+                      {prRows.length===0 ? <div className="mt-2 text-xs text-slate-500">Log weight + reps in workouts.</div> : (
+                        <div className="mt-3 space-y-2">
+                          {prRows.map(r => (
+                            <div key={r.id} className="rounded-2xl border border-slate-200 bg-slate-50 p-3 flex items-center justify-between">
+                              <div className="text-sm">{r.name}</div>
+                              <div className="text-xs text-slate-500">{r.best} {units}</div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </Card>
+              )}
+
+              {tab==="reports" && (
+                <div className="space-y-6">
+                  <div className="no-print flex items-center justify-between gap-3">
+                    <div>
+                      <div className="text-lg font-semibold">Printable Reports</div>
+                      <div className="text-xs text-slate-500">Use your iPhone Share → Print, or print from a computer browser.</div>
+                    </div>
+                    <button
+                      className="rounded-2xl border border-slate-900 bg-slate-900 text-white px-4 py-2 text-sm"
+                      onClick={()=>window.print()}
+                    >
+                      Print / Save PDF
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                    <div className="rounded-3xl border border-slate-200 bg-white p-5 print-card">
+                      <div className="text-xs text-slate-500">Profile</div>
+                      <div className="text-xl font-semibold">{activeProfile.name}</div>
+                      <div className="mt-2 text-xs text-slate-500">Generated: {fmtDate(new Date())}</div>
+                      <div className="mt-4 grid grid-cols-2 gap-3">
+                        <div className="rounded-2xl border border-slate-200 bg-slate-50 p-3">
+                          <div className="text-xs text-slate-500">Total workouts</div>
+                          <div className="text-lg font-semibold">{stats.total}</div>
+                        </div>
+                        <div className="rounded-2xl border border-slate-200 bg-slate-50 p-3">
+                          <div className="text-xs text-slate-500">7-day volume</div>
+                          <div className="text-lg font-semibold">{Math.round(stats.vol7).toLocaleString()}</div>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="rounded-3xl border border-slate-200 bg-white p-5 print-card">
+                      <div className="font-semibold">Training volume</div>
+                      {volumeSeries.length===0 ? <div className="mt-2 text-xs text-slate-500">No workouts yet.</div> : (
+                        <div className="mt-3 h-64">
+                          <ResponsiveContainer width="100%" height="100%">
+                            <BarChart data={volumeSeries}>
+                              <CartesianGrid strokeDasharray="3 3" />
+                              <XAxis dataKey="date" tickFormatter={fmtShort} />
+                              <YAxis />
+                              <Tooltip labelFormatter={(v)=>v} />
+                              <Bar dataKey="volume" />
+                            </BarChart>
+                          </ResponsiveContainer>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="rounded-3xl border border-slate-200 bg-white p-5 print-card">
+                      <div className="font-semibold">Body weight</div>
+                      {weightSeries.length===0 ? <div className="mt-2 text-xs text-slate-500">No body logs yet.</div> : (
+                        <div className="mt-3 h-64">
+                          <ResponsiveContainer width="100%" height="100%">
+                            <LineChart data={weightSeries}>
+                              <CartesianGrid strokeDasharray="3 3" />
+                              <XAxis dataKey="date" tickFormatter={fmtShort} />
+                              <YAxis />
+                              <Tooltip labelFormatter={(v)=>v} />
+                              <Line dataKey="weight" />
+                            </LineChart>
+                          </ResponsiveContainer>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="rounded-3xl border border-slate-200 bg-white p-5 print-card">
+                      <div className="font-semibold">PR summary (estimated 1RM)</div>
+                      {prRows.length===0 ? <div className="mt-2 text-xs text-slate-500">No PRs yet.</div> : (
+                        <div className="mt-3 space-y-2">
+                          {prRows.map(r => (
+                            <div key={r.id} className="rounded-2xl border border-slate-200 bg-slate-50 p-3 flex items-center justify-between">
+                              <div className="text-sm">{r.name}</div>
+                              <div className="text-xs text-slate-500">{r.best} {units}</div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {tab==="settings" && (
+                <Card title="Settings">
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-6 no-print">
+                    <div className="space-y-4">
+                      <div>
+                        <div className="text-sm font-semibold">Units</div>
+                        <select
+                          className="mt-2 w-full rounded-2xl border border-slate-200 bg-white px-3 py-2 text-sm"
+                          value={state.meta.units}
+                          onChange={(e)=>updateState(s=>s.meta.units = e.target.value)}
+                        >
+                          <option value="kg">kg</option>
+                          <option value="lb">lb</option>
+                        </select>
+                      </div>
+
+                      <div>
+                        <div className="text-sm font-semibold">Default rest timer (seconds)</div>
+                        <input
+                          className="mt-2 w-full rounded-2xl border border-slate-200 bg-white px-3 py-2 text-sm"
+                          type="number"
+                          value={state.meta.restSec}
+                          onChange={(e)=>updateState(s=>s.meta.restSec = clamp(Number(e.target.value||0), 10, 900))}
+                        />
+                      </div>
+
+                      <div className="rounded-3xl border border-slate-200 bg-slate-50 p-4">
+                        <div className="text-sm font-semibold">Profiles (family)</div>
+                        <div className="mt-2 text-xs text-slate-600">
+                          Each phone stores its own data. Add profiles if you want multiple people on one device.
+                        </div>
+
+                        <AddProfile
+                          onAdd={(name)=>updateState(s=>s.profiles.push(defaultProfile(name)))}
+                        />
+
+                        <div className="mt-3 space-y-2">
+                          {state.profiles.map(p => (
+                            <div key={p.id} className="flex items-center justify-between rounded-2xl border border-slate-200 bg-white px-3 py-2">
+                              <div className="text-sm">{p.name}</div>
+                              <button
+                                className="text-sm text-rose-700"
+                                onClick={()=>{
+                                  if (!confirm("Delete this profile and ALL its data on this phone?")) return;
+                                  updateState(s=>{
+                                    s.profiles = s.profiles.filter(x=>x.id!==p.id);
+                                    if (s.profiles.length===0) s.profiles=[defaultProfile("Me")];
+                                    s.activeProfileId = s.profiles[0].id;
+                                  });
+                                }}
+                              >
+                                Delete
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="space-y-4">
+                      <div className="rounded-3xl border border-slate-200 bg-white p-4">
+                        <div className="text-sm font-semibold">Backup (free)</div>
+                        <div className="mt-2 flex gap-2 flex-wrap">
+                          <button className="rounded-2xl border border-slate-200 bg-white px-3 py-2 text-sm" onClick={exportJSON}>
+                            Export JSON
+                          </button>
+                          <label className="rounded-2xl border border-slate-200 bg-white px-3 py-2 text-sm cursor-pointer">
+                            Import JSON
+                            <input type="file" accept="application/json" className="hidden"
+                              onChange={(e)=>{ const f=e.target.files?.[0]; if(f) importJSON(f); e.target.value=""; }}
+                            />
+                          </label>
+                        </div>
+                        <div className="mt-2 text-xs text-slate-500">
+                          Use Export occasionally (browser storage can be cleared).
+                        </div>
+                      </div>
+
+                      <div className="rounded-3xl border border-rose-200 bg-rose-50 p-4">
+                        <div className="text-sm font-semibold text-rose-700">Reset (this phone only)</div>
+                        <div className="mt-2 text-xs text-rose-700">Clears all workouts/body data/profiles on this device.</div>
+                        <button
+                          className="mt-3 rounded-2xl border border-rose-200 bg-white px-3 py-2 text-sm text-rose-700"
+                          onClick={()=>{
+                            if (!confirm("Reset all data on this phone?")) return;
+                            localStorage.removeItem(LS_KEY);
+                            setState(defaultState());
+                            setTab("dashboard");
+                            setActiveSessionId(null);
+                          }}
+                        >
+                          Reset all data
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </Card>
+              )}
+
+            </div>
+          </div>
+
+          <footer className="py-8 text-center text-xs text-slate-500 no-print">
+            Tip: On iPhone, open in Safari → Share → Add to Home Screen.
+          </footer>
+        </div>
+      );
+    }
+
+    function Stat({ label, value, sub }) {
+      return (
+        <div className="rounded-3xl border border-slate-200 bg-white p-4 shadow-sm">
+          <div className="text-xs text-slate-500">{label}</div>
+          <div className="mt-1 text-xl font-semibold text-slate-900">{value}</div>
+          {sub ? <div className="mt-1 text-xs text-slate-500">{sub}</div> : null}
+        </div>
+      );
+    }
+
+    function Card({ title, children }) {
+      return (
+        <div className="rounded-3xl border border-slate-200 bg-white shadow-sm">
+          <div className="px-5 py-4 border-b border-slate-100 font-semibold">{title}</div>
+          <div className="p-5">{children}</div>
+        </div>
+      );
+    }
+
+    function Empty({ title, desc }) {
+      return (
+        <div className="rounded-3xl border border-dashed border-slate-200 bg-slate-50 p-8 text-center">
+          <div className="text-sm font-semibold text-slate-900">{title}</div>
+          <div className="mt-2 text-xs text-slate-500">{desc || ""}</div>
+        </div>
+      );
+    }
+
+    function AddProfile({ onAdd }) {
+      const [name, setName] = useState("");
+      return (
+        <div className="mt-3 flex gap-2">
+          <input
+            className="flex-1 rounded-2xl border border-slate-200 bg-white px-3 py-2 text-sm"
+            placeholder="Add family member name…"
+            value={name}
+            onChange={(e)=>setName(e.target.value)}
+          />
+          <button
+            className="rounded-2xl border border-slate-900 bg-slate-900 text-white px-3 py-2 text-sm"
+            onClick={()=>{ const n=name.trim(); if(!n) return; onAdd(n); setName(""); }}
+          >
+            Add
+          </button>
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+  </script>
+</body>
+</html>
